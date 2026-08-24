@@ -108,7 +108,7 @@ flowchart TD
         ReActLoop[Specialist Agent ReAct Step] -->|query| SRet[Source Evidence Retriever\nsources/retrieval.py]
         SRet -->|filter active_sources=True| ChromaDS
         ChromaDS -->|top-k semantic similarity chunks| CtxBuilder[Context Builder\nmemory/context_builder.py]
-        CtxBuilder -->|formatted evidence citations| AgentPrompt[Specialist Agent Prompt\n[Source: paper.pdf | Chunk 2]]
+        CtxBuilder -->|formatted evidence citations| AgentPrompt["Specialist Agent Prompt\nSource Citation: paper.pdf (Chunk 2)"]
     end
 ```
 
