@@ -238,7 +238,7 @@ class GroqProvider(LLMProvider):
                 }
 
             except requests.exceptions.RequestException as e:
-                if attempt < max_attempts - 1:
+                if attempt < len(candidate_list) - 1:
                     time.sleep(3.0)
                     continue
                 return {
@@ -435,9 +435,9 @@ def call_with_fallback(
     category: str = "general"
 ) -> str:
     """
-    Centralized 100% Gemini Zero-Sleep Multi-Model Router.
-    Pre-flight checks LLMBudgetManager, attempts generation via primary Gemini model,
-    and instantly fails over (0ms delay) across candidate Gemini model quotas.
+    Centralized Multi-Provider Router with Zero-Sleep Failover.
+    Pre-flight checks LLMBudgetManager, attempts generation via primary provider/model,
+    and fails over to fallback provider/model if primary hits rate limits or errors.
     """
     if budget is not None:
         check_res = budget.check_preflight(category=category)
@@ -451,7 +451,7 @@ def call_with_fallback(
         system_instruction=system_instruction
     )
 
-    # Candidate cascade from config or parameters
+    # Build candidate cascade list for Gemini models
     cascade_models = []
     if primary_model:
         cascade_models.append(primary_model)
@@ -463,11 +463,12 @@ def call_with_fallback(
         if m not in cascade_models:
             cascade_models.append(m)
 
-    g_prov = REGISTRY.get("gemini")
-    res = g_prov.generate(
+    # 1. Primary Provider Execution
+    p_prov = REGISTRY.get(primary_provider)
+    res = p_prov.generate(
         messages=canonical_messages,
         model=primary_model,
-        model_candidates=cascade_models,
+        model_candidates=cascade_models if primary_provider == "gemini" else None,
         temperature=temperature,
         max_tokens=max_tokens
     )
@@ -480,7 +481,32 @@ def call_with_fallback(
             budget.record_call(category=category, input_tokens=in_tok, output_tokens=out_tok, is_retry=False, is_fallback=False)
         return text
 
-    return res.get("error", "[Gemini Cascade Failure]")
+    primary_err = res.get("error", f"[{primary_provider.capitalize()} Error]")
+
+    # 2. Fallback Provider Execution (if primary failed and fallback is different)
+    if fallback_provider != primary_provider:
+        safe_print(f"[LLM Router] Primary provider '{primary_provider}' failed ({primary_err}). Failing over to '{fallback_provider}'...")
+        fb_prov = REGISTRY.get(fallback_provider)
+        fb_res = fb_prov.generate(
+            messages=canonical_messages,
+            model=fallback_model,
+            model_candidates=cascade_models if fallback_provider == "gemini" else None,
+            temperature=temperature,
+            max_tokens=max_tokens
+        )
+
+        if fb_res["success"]:
+            text = sanitize_scientific_markdown(fb_res["text"])
+            if budget is not None:
+                in_tok = len(str(canonical_messages)) // 4
+                out_tok = len(text) // 4
+                budget.record_call(category=category, input_tokens=in_tok, output_tokens=out_tok, is_retry=False, is_fallback=True)
+            return text
+
+        fallback_err = fb_res.get("error", f"[{fallback_provider.capitalize()} Error]")
+        return f"[LLM Provider Failure]: Primary ({primary_provider}) error: {primary_err} | Fallback ({fallback_provider}) error: {fallback_err}"
+
+    return primary_err
 
 
 def sanitize_scientific_markdown(text: str) -> str:

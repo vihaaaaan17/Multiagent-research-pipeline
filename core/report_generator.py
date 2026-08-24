@@ -68,13 +68,13 @@ class LongFormGenerator:
         mode_clean = mode.lower().strip()
 
         if mode_clean == "answer":
-            return self._generate_answer(question, budget=budget)
+            return self._generate_answer(question, research_doc=research_doc, working_memory=working_memory, budget=budget)
         elif mode_clean == "paragraph":
-            return self._generate_paragraph(question, budget=budget)
+            return self._generate_paragraph(question, research_doc=research_doc, working_memory=working_memory, budget=budget)
         elif mode_clean == "explanation":
-            return self._generate_explanation(question, budget=budget)
+            return self._generate_explanation(question, research_doc=research_doc, working_memory=working_memory, budget=budget)
         elif mode_clean in ("long_form", "longform"):
-            return self._generate_long_form(question, research_doc, working_memory, long_term_memory, budget=budget)
+            return self._generate_long_form(question, research_doc=research_doc, working_memory=working_memory, long_term_memory=long_term_memory, budget=budget)
         else:
             # Default to research_paper / research_report
             return self.generate_report(question, research_doc or {}, working_memory, long_term_memory, budget=budget)
@@ -165,58 +165,104 @@ class LongFormGenerator:
 
         return assembled_report
 
+    def _build_context_block(self, question: str, research_doc: Optional[Dict[str, str]] = None, working_memory=None) -> str:
+        ctx_parts = [f"User Question: {question}"]
+
+        # 1. Attached Source Context & Evidence from WorkingMemory (Open Notebook style)
+        has_src_context = False
+        if working_memory:
+            src_context = working_memory.get_source_evidence_context()
+            if src_context:
+                ctx_parts.append(src_context)
+                has_src_context = True
+
+        # Fallback: Check active sources directly if WorkingMemory context was empty
+        if not has_src_context:
+            try:
+                from sources.service import SourceService
+                from sources.evidence import EvidenceEngine
+                active_ids = SourceService().get_active_sources()
+                if active_ids:
+                    ep = EvidenceEngine().create_evidence_pack(query=question, active_source_ids=active_ids, top_k=5)
+                    if ep and ep.items:
+                        items_str = []
+                        for item in ep.items:
+                            items_str.append(f"Source Title: {item.source_title}\nSnippet:\n{item.text}")
+                        ctx_parts.append("### ATTACHED SOURCE EVIDENCE:\n" + "\n\n".join(items_str))
+            except Exception as ex:
+                pass
+
+        # 2. Accumulated Multi-Agent Research Findings from Phases 1-7
+        if research_doc:
+            research_summary = []
+            for phase_key in ["understand", "literature", "mathematics", "computation", "engineering", "review", "synthesis"]:
+                val = research_doc.get(phase_key)
+                if val and isinstance(val, str) and not val.startswith("[") and len(val.strip()) > 20:
+                    research_summary.append(f"### Phase: {phase_key.upper()}\n{val[:1500]}")
+            if research_summary:
+                ctx_parts.append("### MULTI-AGENT RESEARCH FINDINGS:\n" + "\n\n".join(research_summary))
+
+        return "\n\n".join(ctx_parts)
+
     # -------------------------------------------------------------
     # Direct Mode Handlers (Short Circuits)
     # -------------------------------------------------------------
 
-    def _generate_answer(self, question: str, budget=None) -> str:
+    def _generate_answer(self, question: str, research_doc=None, working_memory=None, budget=None) -> str:
         """Single LLM response for answer mode."""
+        context_block = self._build_context_block(question, research_doc, working_memory)
         messages = [
             {
                 "role": "system",
                 "content": (
                     "You are a concise scientific assistant. Give a clear, direct answer.\n"
+                    "Base your answer directly on the attached source context and research findings provided.\n"
                     "CONSTRAINTS:\n"
                     "1. DO NOT output any emojis.\n"
                     "2. DO NOT output internal thinking processes, scratchpads, or 'Here's a thinking process:' preambles.\n"
                     "3. Use LaTeX ($...$ or $$...$$) for equations."
                 )
             },
-            {"role": "user", "content": question}
+            {"role": "user", "content": context_block}
         ]
         return config.call_with_fallback(messages=messages, primary_model=self.model, max_tokens=2048, budget=budget, category="generation")
 
-    def _generate_paragraph(self, question: str, budget=None) -> str:
+    def _generate_paragraph(self, question: str, research_doc=None, working_memory=None, budget=None) -> str:
         """Single paragraph response mode."""
+        context_block = self._build_context_block(question, research_doc, working_memory)
         messages = [
             {
                 "role": "system",
                 "content": (
                     "Write exactly one clear, coherent, information-dense paragraph answering the prompt.\n"
+                    "Base your text directly on the attached source context and research findings provided.\n"
                     "CONSTRAINTS:\n"
                     "1. DO NOT output any emojis.\n"
                     "2. DO NOT output internal thinking processes, scratchpads, or 'Here's a thinking process:' preambles.\n"
                     "3. Use LaTeX ($...$ or $$...$$) for equations."
                 )
             },
-            {"role": "user", "content": question}
+            {"role": "user", "content": context_block}
         ]
         return config.call_with_fallback(messages=messages, primary_model=self.model, max_tokens=1000, budget=budget, category="generation")
 
-    def _generate_explanation(self, question: str, budget=None) -> str:
-        """Multi-paragraph explanation mode."""
+    def _generate_explanation(self, question: str, research_doc=None, working_memory=None, budget=None) -> str:
+        """Multi-paragraph explanation mode incorporating source context and research findings."""
+        context_block = self._build_context_block(question, research_doc, working_memory)
         messages = [
             {
                 "role": "system",
                 "content": (
-                    "Provide a clear, multi-paragraph technical explanation with key equations and physical concepts.\n"
+                    "Provide a clear, multi-paragraph technical explanation addressing the user question.\n"
+                    "Base your explanation directly on the attached source context and multi-agent research findings provided below.\n"
                     "CONSTRAINTS:\n"
                     "1. DO NOT output any emojis (e.g. 🔹, 🧠, 📌, ✅, ⚠️, 📝, etc.).\n"
                     "2. DO NOT output internal thinking processes, scratchpads, or 'Here's a thinking process:' preambles. Output ONLY clean text.\n"
-                    "3. Use standard LaTeX ($...$ or $$...$$) for equations."
+                    "3. Use standard LaTeX ($...$ or $$...$$) for equations.\n"
+                    "4. If attached source context is present, reference and analyze key concepts from the attached sources."
                 )
             },
-            {"role": "user", "content": question}
+            {"role": "user", "content": context_block}
         ]
         return config.call_with_fallback(messages=messages, primary_model=self.model, max_tokens=4096, budget=budget, category="generation")
 
@@ -284,12 +330,16 @@ class LongFormGenerator:
             f"}}\n"
         )
 
-        res_text = config.call_llm_api(
-            prompt=prompt,
-            provider="gemini",
-            model=self.model,
-            temperature=0.2,
-            max_tokens=2048
+        messages_outline = [
+            {"role": "system", "content": "You are a scientific report architect. Return ONLY a valid JSON object for the paper outline."},
+            {"role": "user", "content": prompt}
+        ]
+        res_text = config.call_with_fallback(
+            messages=messages_outline,
+            primary_model=self.model,
+            max_tokens=2048,
+            budget=None,  # outline call tracked by budget manager
+            category="generation"
         )
 
         outline_json = self._parse_json_from_response(res_text, question)
@@ -303,23 +353,36 @@ class LongFormGenerator:
         sec_clean = section_id.lower()
 
         if "abstract" in sec_clean:
-            return f"QUESTION:\n{research_doc.get('question')}\n\nSYNTHESIS:\n{research_doc.get('synthesis')[:2500]}"
+            q = (research_doc.get('question') or '')
+            s = (research_doc.get('synthesis') or '')[:2500]
+            return f"QUESTION:\n{q}\n\nSYNTHESIS:\n{s}"
         elif "intro" in sec_clean:
-            return f"QUESTION:\n{research_doc.get('question')}\n\nUNDERSTANDING:\n{research_doc.get('understand')[:2000]}\n\nLITERATURE:\n{research_doc.get('literature')[:2000]}"
+            q = (research_doc.get('question') or '')
+            u = (research_doc.get('understand') or '')[:2000]
+            l = (research_doc.get('literature') or '')[:2000]
+            return f"QUESTION:\n{q}\n\nUNDERSTANDING:\n{u}\n\nLITERATURE:\n{l}"
         elif "background" in sec_clean or "related" in sec_clean:
-            return f"LITERATURE FINDINGS:\n{research_doc.get('literature')[:4000]}"
+            return f"LITERATURE FINDINGS:\n{(research_doc.get('literature') or '')[:4000]}"
         elif "method" in sec_clean or "math" in sec_clean or "analysis" in sec_clean:
-            return f"MATHEMATICAL DERIVATIONS:\n{research_doc.get('mathematics')[:4500]}\n\nLITERATURE EQUATIONS:\n{research_doc.get('literature')[:1500]}"
+            m = (research_doc.get('mathematics') or '')[:4500]
+            l = (research_doc.get('literature') or '')[:1500]
+            return f"MATHEMATICAL DERIVATIONS:\n{m}\n\nLITERATURE EQUATIONS:\n{l}"
         elif "result" in sec_clean or "num" in sec_clean or "compute" in sec_clean:
-            return f"NUMERICAL RESULTS:\n{research_doc.get('computation')[:3500]}\n\nENGINEERING CHECKS:\n{research_doc.get('engineering')[:2000]}"
+            c = (research_doc.get('computation') or '')[:3500]
+            e = (research_doc.get('engineering') or '')[:2000]
+            return f"NUMERICAL RESULTS:\n{c}\n\nENGINEERING CHECKS:\n{e}"
         elif "discuss" in sec_clean or "engine" in sec_clean:
-            return f"ENGINEERING ASSESSMENT:\n{research_doc.get('engineering')[:3000]}\n\nREVIEW FEEDBACK:\n{research_doc.get('review')[:2500]}"
+            e = (research_doc.get('engineering') or '')[:3000]
+            r = (research_doc.get('review') or '')[:2500]
+            return f"ENGINEERING ASSESSMENT:\n{e}\n\nREVIEW FEEDBACK:\n{r}"
         elif "conclus" in sec_clean:
-            return f"QUESTION:\n{research_doc.get('question')}\n\nSYNTHESIS:\n{research_doc.get('synthesis')[:3000]}"
+            q = (research_doc.get('question') or '')
+            s = (research_doc.get('synthesis') or '')[:3000]
+            return f"QUESTION:\n{q}\n\nSYNTHESIS:\n{s}"
         elif "refer" in sec_clean:
-            return f"LITERATURE PAPERS:\n{research_doc.get('literature')[:3500]}"
+            return f"LITERATURE PAPERS:\n{(research_doc.get('literature') or '')[:3500]}"
         else:
-            return f"RESEARCH SYNTHESIS:\n{research_doc.get('synthesis')[:4000]}"
+            return f"RESEARCH SYNTHESIS:\n{(research_doc.get('synthesis') or '')[:4000]}"
 
     def _generate_single_section_with_retry(
         self,

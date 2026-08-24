@@ -127,8 +127,8 @@ class ReActLoop:
                 # Step D3: Tool Result Validation
                 is_tool_error = (
                     tool_result_str.startswith("[Tool Error]") or
-                    tool_result_str.startswith("Tool '") and "not found" in tool_result_str or
-                    "429" in tool_result_str and "Rate" in tool_result_str or
+                    (tool_result_str.startswith("Tool '") and "not found" in tool_result_str) or
+                    ("429" in tool_result_str and "Rate" in tool_result_str) or
                     "timeout" in tool_result_str.lower()
                 )
 

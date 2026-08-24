@@ -19,6 +19,7 @@ from typing import Literal, Optional, List, Set, Dict, Any
 import networkx as nx
 from pydantic import BaseModel, Field
 from colorama import Fore, Style, init
+from core.providers import safe_print
 
 init(autoreset=True)
 
@@ -125,7 +126,7 @@ class KnowledgeGraphMemory:
                 created_at=datetime.datetime.now().isoformat()
             )
             if self.verbose:
-                print(f"{Fore.CYAN}[KG Memory] Added entity node: {canonical} ({entity_type}){Style.RESET_ALL}")
+                safe_print(f"{Fore.CYAN}[KG Memory] Added entity node: {canonical} ({entity_type}){Style.RESET_ALL}")
         else:
             node_data = self.graph.nodes[canonical]
             node_data["mention_count"] += 1
@@ -177,7 +178,7 @@ class KnowledgeGraphMemory:
             schema_version=schema_version
         )
         if self.verbose:
-            print(f"{Fore.MAGENTA}[KG Memory] Added edge: ({s_canonical}) --[{clean_pred}]--> ({t_canonical}){Style.RESET_ALL}")
+            safe_print(f"{Fore.MAGENTA}[KG Memory] Added edge: ({s_canonical}) --[{clean_pred}]--> ({t_canonical}){Style.RESET_ALL}")
 
     def add_extracted_graph(self, extracted: ExtractedGraph, source_doc: str = "system") -> None:
         """Ingest a full ExtractedGraph (entities + relations)."""
@@ -276,7 +277,7 @@ class KnowledgeGraphMemory:
             check_res = budget.check_preflight(category="kg_extraction")
             if not check_res["allowed"]:
                 if self.verbose:
-                    print(f"{Fore.YELLOW}[KG Memory] LLM extraction skipped by budget manager: {check_res['detail']}{Style.RESET_ALL}")
+                    safe_print(f"{Fore.YELLOW}[KG Memory] LLM extraction skipped by budget manager: {check_res['detail']}{Style.RESET_ALL}")
                 return ExtractedGraph()
 
         try:
@@ -311,7 +312,7 @@ class KnowledgeGraphMemory:
                 return ExtractedGraph(entities=entities, relations=relations)
         except Exception as e:
             if self.verbose:
-                print(f"{Fore.YELLOW}[KG Memory] LLM extraction skipped/failed: {e}{Style.RESET_ALL}")
+                safe_print(f"{Fore.YELLOW}[KG Memory] LLM extraction skipped/failed: {e}{Style.RESET_ALL}")
 
         return ExtractedGraph()
 
@@ -528,7 +529,7 @@ class KnowledgeGraphMemory:
             json.dump(payload, f, indent=2)
 
         if self.verbose:
-            print(f"{Fore.GREEN}[KG Memory] Graph saved to {target} ({len(nodes_data)} nodes, {len(edges_data)} edges){Style.RESET_ALL}")
+            safe_print(f"{Fore.GREEN}[KG Memory] Graph saved to {target} ({len(nodes_data)} nodes, {len(edges_data)} edges){Style.RESET_ALL}")
 
     def load_from_json(self, filepath: Optional[str] = None) -> None:
         """Load graph state from a JSON file."""
@@ -554,4 +555,4 @@ class KnowledgeGraphMemory:
             self.graph.add_edge(source, target_node, **edge_info)
 
         if self.verbose:
-            print(f"{Fore.GREEN}[KG Memory] Graph loaded from {target} ({self.graph.number_of_nodes()} nodes, {self.graph.number_of_edges()} edges){Style.RESET_ALL}")
+            safe_print(f"{Fore.GREEN}[KG Memory] Graph loaded from {target} ({self.graph.number_of_nodes()} nodes, {self.graph.number_of_edges()} edges){Style.RESET_ALL}")

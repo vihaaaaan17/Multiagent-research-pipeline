@@ -141,7 +141,7 @@ class LongTermMemory:
     def store_document(self, content: str, metadata: Optional[dict] = None) -> int:
         """
         Store reusable research document chunk/finding in JSON storage AND ChromaDB Vector collection.
-        Metadata: (source, phase, topic, agent, timestamp, confidence, document_id).
+        Metadata: (source, phase, topic, agent, timestamp, confidence, document_id, source_id, chunk_id).
         """
         meta = metadata or {}
         doc_id = len(self._data["notes"])
@@ -153,6 +153,8 @@ class LongTermMemory:
             "content":     content,
             "tags":        meta.get("tags", []),
             "metadata":    meta,
+            "source_id":   meta.get("source_id"),
+            "chunk_id":    meta.get("chunk_id"),
             "timestamp":   time.strftime("%Y-%m-%d %H:%M:%S"),
         }
         self._data["notes"].append(note)
@@ -180,9 +182,31 @@ class LongTermMemory:
                     print(f"{Fore.YELLOW}[LongTermMemory] ChromaDB upsert warning: {e}{Style.RESET_ALL}")
 
         if self.verbose:
-            print(f"{Fore.GREEN}[LongTermMemory] Stored research chunk #{doc_id} in Vector DB | meta={meta} | '{content[:60]}...'{Style.RESET_ALL}")
+            print(f"{Fore.GREEN}[LongTermMemory] Stored research note #{doc_id} ('{doc_id_str}'){Style.RESET_ALL}")
 
         return doc_id
+
+    def store_research_finding(
+        self,
+        finding: str,
+        source_id: Optional[str] = None,
+        chunk_id: Optional[str] = None,
+        document_id: Optional[str] = None,
+        source_type: Optional[str] = None,
+        metadata: Optional[dict] = None
+    ) -> int:
+        """Store a promoted research finding with explicit source provenance metadata."""
+        meta = metadata or {}
+        if source_id:
+            meta["source_id"] = source_id
+        if chunk_id:
+            meta["chunk_id"] = chunk_id
+        if document_id:
+            meta["document_id"] = document_id
+        if source_type:
+            meta["source_type"] = source_type
+
+        return self.store_document(content=finding, metadata=meta)
 
     def add_note(self, content: str, tags: Optional[List[str]] = None) -> int:
         """Alias for store_document."""

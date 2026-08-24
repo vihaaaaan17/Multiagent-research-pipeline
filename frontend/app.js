@@ -76,8 +76,7 @@ function initFileUpload() {
   const uploadBtn = document.getElementById("upload-btn");
   const fileInput = document.getElementById("file-upload-input");
 
-  if (uploadBtn && fileInput) {
-    uploadBtn.addEventListener("click", () => fileInput.click());
+  if (fileInput) {
     fileInput.addEventListener("change", (e) => {
       if (e.target.files && e.target.files[0]) {
         uploadedFiles.push(e.target.files[0]);
@@ -509,7 +508,7 @@ function renderSidebarHistory() {
     if (items.length === 0) return;
     const groupHeader = document.createElement("div");
     groupHeader.className = "history-group-header";
-    groupHeader.style.cssText = "font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.8px; color: rgba(255, 255, 255, 0.4); margin: 8px 0 4px 4px;";
+    groupHeader.style.cssText = "font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 1px; color: rgba(255, 255, 255, 0.75); margin: 14px 0 6px 4px;";
     groupHeader.innerText = groupTitle;
     list.appendChild(groupHeader);
 
@@ -528,13 +527,20 @@ function renderSidebarHistory() {
   renderGroup("PREVIOUS", previousSessions);
 }
 
-function startNewChat() {
+async function startNewChat() {
   if (eventSource) eventSource.close();
   activeChatId = null;
   activeReportContext = "";
 
   resetKGCounters();
   navigateToView("home", null, true);
+
+  try {
+    await fetch("/api/sources/clear", { method: "POST" });
+    fetchSourcesAndRender();
+  } catch (err) {
+    console.error("Error clearing sources on new chat:", err);
+  }
 
   const container = document.getElementById("chat-messages");
   if (container) container.innerHTML = "";
@@ -1432,4 +1438,448 @@ window.renderKaTeXMath = function(containerId) {
 document.addEventListener("DOMContentLoaded", () => {
   initGraphStudio();
   resetKGCounters();
+  fetchSourcesAndRender();
+
+  // Permanent native file picker change listener
+  const fileInput = document.getElementById("file-upload-input");
+  if (fileInput) {
+    fileInput.addEventListener("change", (e) => {
+      if (e.target.files && e.target.files.length > 0) {
+        for (let i = 0; i < e.target.files.length; i++) {
+          uploadSourceFile(e.target.files[i]);
+        }
+        fileInput.value = "";
+      }
+    });
+  }
+
+  // Add drag and drop file upload support on composer container
+  const composer = document.querySelector(".input-container-wrapper");
+  if (composer) {
+    composer.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      composer.style.borderColor = "#94a3b8";
+    });
+    composer.addEventListener("dragleave", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      composer.style.borderColor = "";
+    });
+    composer.addEventListener("drop", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      composer.style.borderColor = "";
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+        for (let i = 0; i < e.dataTransfer.files.length; i++) {
+          uploadSourceFile(e.dataTransfer.files[i]);
+        }
+      }
+    });
+  }
+});
+
+
+/* -------------------------------------------------------------
+   Noesis Source Intelligence — Frontend Handlers & Popover
+------------------------------------------------------------- */
+window.toggleSourcePopover = function(e) {
+  if (e) e.stopPropagation();
+  const pop = document.getElementById("source-popover");
+  if (!pop) return;
+  pop.style.display = (pop.style.display === "none" || !pop.style.display) ? "flex" : "none";
+};
+
+document.addEventListener("click", (e) => {
+  const pop = document.getElementById("source-popover");
+  const btn = document.getElementById("upload-btn");
+  if (pop && pop.style.display !== "none" && !pop.contains(e.target) && !btn.contains(e.target)) {
+    pop.style.display = "none";
+  }
+});
+
+window.prepareFileInput = function(type) {
+  const pop = document.getElementById("source-popover");
+  if (pop) pop.style.display = "none";
+
+  const fileInput = document.getElementById("file-upload-input");
+  if (fileInput) {
+    fileInput.accept = type === "audio" ? ".mp3,.wav,.m4a,.aac" : ".pdf,.txt,.md,.doc,.docx";
+    fileInput.value = "";
+  }
+};
+
+window.triggerSourceInput = function(type) {
+  const pop = document.getElementById("source-popover");
+  if (pop) pop.style.display = "none";
+  openSourceInputModal(type);
+};
+
+let currentModalSourceType = null;
+
+window.handleModalFileSelected = function(e) {
+  const badge = document.getElementById("modal-file-selected-name");
+  const titleField = document.getElementById("modal-input-title");
+  if (e.target.files && e.target.files[0]) {
+    const file = e.target.files[0];
+    if (badge) {
+      badge.innerText = `Selected File: 📄 ${file.name} (${(file.size / 1024).toFixed(1)} KB)`;
+      badge.style.display = "block";
+    }
+    if (titleField && !titleField.value) {
+      titleField.value = file.name;
+    }
+  }
+};
+
+window.openSourceInputModal = function(type) {
+  currentModalSourceType = type;
+  const modal = document.getElementById("source-input-modal");
+  const icon = document.getElementById("modal-title-icon");
+  const title = document.getElementById("modal-title");
+  const titleField = document.getElementById("modal-title-field");
+  const fileField = document.getElementById("modal-file-field");
+  const textField = document.getElementById("modal-text-field");
+  const inputLabel = document.getElementById("modal-input-label");
+  const inputVal = document.getElementById("modal-input-val");
+  const textareaVal = document.getElementById("modal-textarea-val");
+  const modalFileInput = document.getElementById("modal-file-input");
+  const fileBadge = document.getElementById("modal-file-selected-name");
+  const errorMsg = document.getElementById("modal-error-msg");
+
+  if (!modal) return;
+
+  errorMsg.style.display = "none";
+  errorMsg.innerText = "";
+  inputVal.value = "";
+  textareaVal.value = "";
+  if (modalFileInput) modalFileInput.value = "";
+  if (fileBadge) { fileBadge.innerText = ""; fileBadge.style.display = "none"; }
+  document.getElementById("modal-input-title").value = "";
+
+  if (type === "pdf" || type === "file") {
+    icon.innerHTML = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line></svg>`;
+    title.innerText = "Add PDF / Document File";
+    if (fileField) fileField.style.display = "block";
+    if (titleField) titleField.style.display = "block";
+    if (textField) textField.style.display = "none";
+    if (modalFileInput) modalFileInput.accept = ".pdf,.txt,.md,.doc,.docx";
+  } else if (type === "audio") {
+    icon.innerHTML = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path><path d="M19 10v2a7 7 0 0 1-14 0v-2"></path><line x1="12" y1="19" x2="12" y2="23"></line><line x1="8" y1="23" x2="16" y2="23"></line></svg>`;
+    title.innerText = "Add Audio Source";
+    if (fileField) fileField.style.display = "block";
+    if (titleField) titleField.style.display = "block";
+    if (textField) textField.style.display = "none";
+    if (modalFileInput) modalFileInput.accept = ".mp3,.wav,.m4a,.aac";
+  } else if (type === "web") {
+    icon.innerHTML = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><line x1="2" y1="12" x2="22" y2="12"></line><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path></svg>`;
+    title.innerText = "Add Web Page Source";
+    inputLabel.innerText = "Web Article URL";
+    inputVal.placeholder = "https://example.com/article";
+    if (fileField) fileField.style.display = "none";
+    if (textField) textField.style.display = "block";
+    inputVal.style.display = "block";
+    textareaVal.style.display = "none";
+    if (titleField) titleField.style.display = "none";
+  } else if (type === "youtube") {
+    icon.innerHTML = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M22.54 6.42a2.78 2.78 0 0 0-1.94-2C18.88 4 12 4 12 4s-6.88 0-8.6.46a2.78 2.78 0 0 0-1.94 2A29 29 0 0 0 1 11.75a29 29 0 0 0 .46 5.33A2.78 2.78 0 0 0 3.4 19c1.72.46 8.6.46 8.6.46s6.88 0 8.6-.46a2.78 2.78 0 0 0 1.94-2 29 29 0 0 0 .46-5.25 29 29 0 0 0-.46-5.33z"></path><polygon points="9.75 15.02 15.5 11.75 9.75 8.48 9.75 15.02"></polygon></svg>`;
+    title.innerText = "Add YouTube Video Source";
+    inputLabel.innerText = "YouTube Video URL";
+    inputVal.placeholder = "https://www.youtube.com/watch?v=...";
+    if (fileField) fileField.style.display = "none";
+    if (textField) textField.style.display = "block";
+    inputVal.style.display = "block";
+    textareaVal.style.display = "none";
+    if (titleField) titleField.style.display = "none";
+  } else if (type === "text") {
+    icon.innerHTML = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><line x1="17" y1="10" x2="3" y2="10"></line><line x1="21" y1="6" x2="3" y2="6"></line><line x1="21" y1="14" x2="3" y2="14"></line></svg>`;
+    title.innerText = "Add Raw Text Note";
+    inputLabel.innerText = "Text Note Content";
+    if (fileField) fileField.style.display = "none";
+    if (textField) textField.style.display = "block";
+    inputVal.style.display = "none";
+    textareaVal.style.display = "block";
+    if (titleField) titleField.style.display = "block";
+  }
+
+  modal.style.display = "flex";
+  setTimeout(() => {
+    if (type === "pdf" || type === "file" || type === "audio") {
+      if (modalFileInput) modalFileInput.click();
+    } else if (type === "text") {
+      textareaVal.focus();
+    } else {
+      inputVal.focus();
+    }
+  }, 100);
+};
+
+window.closeSourceInputModal = function(e) {
+  if (e) e.stopPropagation();
+  const modal = document.getElementById("source-input-modal");
+  if (modal) modal.style.display = "none";
+};
+
+window.submitSourceInputModal = async function() {
+  const errorMsg = document.getElementById("modal-error-msg");
+  const submitBtn = document.getElementById("modal-submit-btn");
+  const type = currentModalSourceType;
+
+  errorMsg.style.display = "none";
+
+  let title = document.getElementById("modal-input-title").value.trim();
+
+  submitBtn.disabled = true;
+  submitBtn.innerHTML = `<span>Processing...</span>`;
+
+  try {
+    let res;
+    if (type === "pdf" || type === "file" || type === "audio") {
+      const fileInput = document.getElementById("modal-file-input");
+      if (!fileInput || !fileInput.files || fileInput.files.length === 0) {
+        errorMsg.innerText = "Please select a file to upload.";
+        errorMsg.style.display = "block";
+        submitBtn.disabled = false;
+        submitBtn.innerHTML = `<span>Add Source</span>`;
+        return;
+      }
+      res = await uploadSourceFile(fileInput.files[0]);
+    } else if (type === "text") {
+      let val = document.getElementById("modal-textarea-val").value.trim();
+      if (!val) {
+        errorMsg.innerText = "Please enter text content.";
+        errorMsg.style.display = "block";
+        submitBtn.disabled = false;
+        submitBtn.innerHTML = `<span>Add Source</span>`;
+        return;
+      }
+      res = await uploadSourceText(val, title);
+    } else {
+      let val = document.getElementById("modal-input-val").value.trim();
+      if (!val) {
+        errorMsg.innerText = "Please enter a valid URL.";
+        errorMsg.style.display = "block";
+        submitBtn.disabled = false;
+        submitBtn.innerHTML = `<span>Add Source</span>`;
+        return;
+      }
+      res = await uploadSourceURL(val, type, title);
+    }
+
+    submitBtn.disabled = false;
+    submitBtn.innerHTML = `<span>Add Source</span>`;
+
+    if (res && res.ok) {
+      closeSourceInputModal();
+      await fetchSourcesAndRender();
+    } else if (res) {
+      const errData = await res.json();
+      errorMsg.innerText = errData.detail || "Failed to add source.";
+      errorMsg.style.display = "block";
+    }
+  } catch (err) {
+    submitBtn.disabled = false;
+    submitBtn.innerHTML = `<span>Add Source</span>`;
+    errorMsg.innerText = `Network or processing error: ${err.message}`;
+    errorMsg.style.display = "block";
+  }
+};
+
+async function uploadSourceFile(file) {
+  const formData = new FormData();
+  formData.append("file", file);
+  formData.append("title", file.name);
+
+  // Render immediate loading state in floating rail
+  const rail = document.getElementById("source-context-rail");
+  const container = document.getElementById("source-rail-items");
+  if (rail) rail.style.display = "block";
+  if (container) {
+    const tempId = "uploading_" + Date.now();
+    const tempChip = document.createElement("div");
+    tempChip.className = "rail-item-chip active";
+    tempChip.id = tempId;
+    tempChip.innerHTML = `<span class="status-dot processing"></span><span>Uploading ${file.name}...</span>`;
+    container.appendChild(tempChip);
+  }
+
+  try {
+    const res = await fetch("/api/sources/upload", { method: "POST", body: formData });
+    if (res.ok) {
+      await fetchSourcesAndRender();
+    } else {
+      const err = await res.json();
+      alert(`Source upload failed: ${err.detail || "Error"}`);
+      await fetchSourcesAndRender();
+    }
+    return res;
+  } catch (err) {
+    console.error("Upload error:", err);
+    await fetchSourcesAndRender();
+  }
+}
+
+async function uploadSourceURL(url, type, title) {
+  const formData = new FormData();
+  formData.append("url", url);
+  formData.append("source_type", type);
+  formData.append("title", title || url);
+
+  try {
+    const res = await fetch("/api/sources/upload", { method: "POST", body: formData });
+    return res;
+  } catch (err) {
+    console.error("URL upload error:", err);
+    throw err;
+  }
+}
+
+async function uploadSourceText(text, title) {
+  const formData = new FormData();
+  formData.append("text_content", text);
+  formData.append("title", title || "Raw Text Note");
+
+  try {
+    const res = await fetch("/api/sources/upload", { method: "POST", body: formData });
+    return res;
+  } catch (err) {
+    console.error("Text upload error:", err);
+    throw err;
+  }
+}
+
+window.fetchSourcesAndRender = async function() {
+  try {
+    const res = await fetch("/api/sources");
+    if (!res.ok) return;
+    const data = await res.json();
+    const sources = data.sources || [];
+    const activeIds = new Set(data.active_source_ids || []);
+
+    const rail = document.getElementById("source-context-rail");
+    const container = document.getElementById("source-rail-items");
+    if (!rail || !container) return;
+
+    if (sources.length === 0) {
+      rail.style.display = "none";
+      return;
+    }
+
+    rail.style.display = "block";
+    container.innerHTML = "";
+
+    sources.forEach(s => {
+      const isActive = activeIds.has(s.id);
+      const chip = document.createElement("div");
+      chip.className = `rail-item-chip ${isActive ? "active" : ""}`;
+
+      const statusClass = (s.status || "ready").toLowerCase();
+      chip.innerHTML = `
+        <input type="checkbox" ${isActive ? "checked" : ""} onchange="toggleSourceActive('${s.id}', this.checked)">
+        <span class="status-dot ${statusClass}"></span>
+        <span>${s.title}</span>
+        <button type="button" class="remove-src-btn" title="Remove Source" onclick="deleteSource('${s.id}')">✕</button>
+      `;
+      container.appendChild(chip);
+    });
+  } catch (err) {
+    console.error("Fetch sources error:", err);
+  }
+};
+
+window.toggleSourceActive = async function(sourceId, isChecked) {
+  try {
+    const res = await fetch("/api/sources");
+    if (!res.ok) return;
+    const data = await res.json();
+    let activeSet = new Set(data.active_source_ids || []);
+
+    if (isChecked) {
+      activeSet.add(sourceId);
+    } else {
+      activeSet.delete(sourceId);
+    }
+
+    await fetch("/api/sources/toggle", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ active_source_ids: Array.from(activeSet) })
+    });
+
+    fetchSourcesAndRender();
+  } catch (err) {
+    console.error("Toggle source error:", err);
+  }
+};
+
+window.deleteSource = async function(sourceId) {
+  try {
+    await fetch(`/api/sources/${sourceId}`, { method: "DELETE" });
+    fetchSourcesAndRender();
+  } catch (err) {
+    console.error("Delete source error:", err);
+  }
+};
+
+// Make Attached Sources Box Draggable Across the Screen
+function initSourceRailDraggable() {
+  const rail = document.getElementById("source-context-rail");
+  const handle = document.getElementById("rail-drag-handle");
+  if (!rail || !handle) return;
+
+  let pos1 = 0, pos2 = 0, pos3 = 0, pos4 = 0;
+
+  handle.onmousedown = (e) => {
+    e = e || window.event;
+    e.preventDefault();
+    pos3 = e.clientX;
+    pos4 = e.clientY;
+    rail.style.transition = "none";
+    document.onmouseup = () => {
+      document.onmouseup = null;
+      document.onmousemove = null;
+      handle.style.cursor = "grab";
+      rail.style.transition = "";
+    };
+    document.onmousemove = (e) => {
+      e = e || window.event;
+      e.preventDefault();
+      pos1 = pos3 - e.clientX;
+      pos2 = pos4 - e.clientY;
+      pos3 = e.clientX;
+      pos4 = e.clientY;
+      rail.style.top = (rail.offsetTop - pos2) + "px";
+      rail.style.left = (rail.offsetLeft - pos1) + "px";
+      rail.style.bottom = "auto";
+      rail.style.right = "auto";
+    };
+    handle.style.cursor = "grabbing";
+  };
+
+  handle.ontouchstart = (e) => {
+    const touch = e.touches[0];
+    pos3 = touch.clientX;
+    pos4 = touch.clientY;
+    rail.style.transition = "none";
+    document.ontouchend = () => {
+      document.ontouchend = null;
+      document.ontouchmove = null;
+      rail.style.transition = "";
+    };
+    document.ontouchmove = (e) => {
+      const touch = e.touches[0];
+      pos1 = pos3 - touch.clientX;
+      pos2 = pos4 - touch.clientY;
+      pos3 = touch.clientX;
+      pos4 = touch.clientY;
+      rail.style.top = (rail.offsetTop - pos2) + "px";
+      rail.style.left = (rail.offsetLeft - pos1) + "px";
+      rail.style.bottom = "auto";
+      rail.style.right = "auto";
+    };
+  };
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  initSourceRailDraggable();
 });

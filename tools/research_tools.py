@@ -16,7 +16,7 @@ import ast
 import math
 import operator
 import re
-from typing import Optional
+from typing import Optional, List, Any
 from .base_tool import BaseTool, ToolResult
 
 
@@ -632,3 +632,48 @@ class LatexFormatterTool(BaseTool):
             return ToolResult(success=False, error="LatexFormatterTool requires 'sympy'. Run: pip install sympy")
         except Exception as e:
             return ToolResult(success=False, error=f"LaTeX formatting error: {e} (Input: '{input_text}')")
+
+
+# ---------------------------------------------------------------------
+# 7. Source Search Tool
+# ---------------------------------------------------------------------
+
+class SourceSearchTool(BaseTool):
+    """
+    Retrieves relevant evidence passages and academic citations from attached user sources.
+    """
+
+    def __init__(self, retrieval_engine: Optional[Any] = None, active_source_ids: Optional[List[str]] = None):
+        super().__init__(
+            name="search_source_context",
+            description=(
+                "Searches attached user sources (PDFs, URLs, YouTube, Audio, Text) for evidence matching a query. "
+                "Input: search query phrase. Returns formatted evidence snippets with citations."
+            )
+        )
+        self.retrieval_engine = retrieval_engine
+        self.active_source_ids = active_source_ids
+
+    def run(self, input_text: str) -> ToolResult:
+        try:
+            from sources.evidence import EvidenceEngine
+            engine = EvidenceEngine(retrieval_engine=self.retrieval_engine)
+            pack = engine.create_evidence_pack(
+                query=input_text.strip(),
+                active_source_ids=self.active_source_ids,
+                top_k=5
+            )
+
+            if not pack.items:
+                return ToolResult(
+                    success=True,
+                    output=f"No matching evidence found in active sources for query: '{input_text}'."
+                )
+
+            lines = [f"Found {len(pack.items)} evidence passage(s) for query: '{input_text}':"]
+            for item in pack.items:
+                lines.append(f"- {item.citation}: {item.text[:350]}")
+
+            return ToolResult(success=True, output="\n".join(lines))
+        except Exception as e:
+            return ToolResult(success=False, error=f"Source search error: {e}")

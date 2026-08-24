@@ -66,6 +66,7 @@ class LLMBudgetManager:
         self.react_calls = 0
         self.generation_calls = 0
         self.judge_calls = 0
+        self.source_enrichment_calls = 0
 
     def check_preflight(self, category: str = "general", estimated_tokens: int = 1500) -> Dict[str, Any]:
         """
@@ -146,6 +147,8 @@ class LLMBudgetManager:
                 self.generation_calls += 1
             elif category == "judge":
                 self.judge_calls += 1
+            elif category == "source_enrichment":
+                self.source_enrichment_calls += 1
 
             pct = (self.calls_used / self.max_llm_calls) * 100.0
             if pct >= 90.0:
@@ -169,7 +172,8 @@ class LLMBudgetManager:
                 "kg_extraction_calls": self.kg_extraction_calls,
                 "react_calls": self.react_calls,
                 "generation_calls": self.generation_calls,
-                "judge_calls": self.judge_calls
+                "judge_calls": self.judge_calls,
+                "source_enrichment_calls": self.source_enrichment_calls
             }
 
     def to_dict(self) -> Dict[str, Any]:

@@ -43,7 +43,7 @@ class ContextBuilder:
             if lt_context:
                 system_content += f"\n\n{lt_context}"
 
-        # 2. Retrieve query-aware Working Memory Knowledge Graph context
+        # 2. Retrieve query-aware Working Memory & Active Source Evidence context
         if working_memory:
             wm_context = working_memory.get_context(query=user_query)
             if wm_context:

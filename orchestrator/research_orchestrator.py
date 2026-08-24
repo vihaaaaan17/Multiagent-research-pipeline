@@ -69,6 +69,7 @@ class ResearchOrchestrator:
         verbose: bool = True,
         working_memory: Optional[WorkingMemory] = None,
         long_term_memory: Optional[LongTermMemory] = None,
+        active_source_ids: Optional[List[str]] = None,
         enable_judge: bool = False,
         **kwargs
     ):
@@ -77,6 +78,7 @@ class ResearchOrchestrator:
         self.output_dir = output_dir
         self.verbose = verbose
         self.enable_judge = enable_judge
+        self.active_source_ids = list(active_source_ids) if active_source_ids is not None else []
 
         self.checkpoint_dir = os.path.join(self.output_dir, "checkpoints")
         os.makedirs(self.checkpoint_dir, exist_ok=True)
@@ -85,6 +87,9 @@ class ResearchOrchestrator:
         self.working_memory = working_memory or WorkingMemory(verbose=self.verbose)
         self.long_term_memory = long_term_memory or LongTermMemory(verbose=self.verbose)
         self.graph_memory = self.working_memory.graph_memory
+
+        if self.active_source_ids:
+            self.working_memory.set_active_sources(self.active_source_ids)
 
         # Initialize Centralized LLM Budget Manager
         from core.budget_manager import LLMBudgetManager
@@ -182,6 +187,21 @@ class ResearchOrchestrator:
         self.status = "RUNNING"
         self._print_header(question, active_phase_indices)
 
+        # Retrieve Evidence Pack for active sources if present.
+        # If a retrieval_engine was provided via working_memory._retrieval_engine, use it to
+        # share the same in-memory chunk index as the upload endpoints.
+        if self.active_source_ids:
+            try:
+                from sources.evidence import EvidenceEngine
+                shared_engine = getattr(self.working_memory, "_retrieval_engine", None)
+                ep = EvidenceEngine(retrieval_engine=shared_engine).create_evidence_pack(
+                    query=question, active_source_ids=self.active_source_ids, top_k=6
+                )
+                self.working_memory.set_evidence_pack(ep)
+            except Exception as ex:
+                if self.verbose:
+                    config.safe_print(f"{Fore.YELLOW}[Orchestrator] Source evidence pack warning: {ex}{Style.RESET_ALL}")
+
         for phase_num in active_phase_indices:
             phase_name, phase_desc = self.PHASES[phase_num]
 
@@ -245,14 +265,17 @@ class ResearchOrchestrator:
 
     def _phase_understand(self) -> (str, bool):
         """Phase 1: Planning & Sub-problem decomposition."""
+        source_ctx = self.working_memory.get_source_evidence_context()
         prompt = (
             f"Decompose this research question into 3-5 specific sub-problems:\n\n"
             f"Question: {self.doc['question']}\n\n"
-            f"Specify required analysis types (literature/mathematics/numerical/engineering) "
-            f"and key physical parameters."
         )
+        if source_ctx:
+            prompt += f"Attached Source Evidence:\n{source_ctx}\n\n"
+        prompt += "Specify required analysis types (literature/mathematics/numerical/engineering) and key physical parameters."
+
         messages = [
-            {"role": "system", "content": "You are an expert research planner."},
+            {"role": "system", "content": "You are an expert research planner. Analyze the question and any attached source context."},
             {"role": "user", "content": prompt}
         ]
         result = config.call_with_fallback(messages=messages, max_tokens=1000, budget=self.budget, category="understand")
@@ -266,7 +289,10 @@ class ResearchOrchestrator:
         """Phase 2: Literature Scout searches arXiv & Wikipedia."""
         agent = self._get_agent("literature")
         agent.reset()
+        source_ctx = self.working_memory.get_source_evidence_context()
         task = f"Research Question: {self.doc['question']}\nSearch literature for governing equations, methods, and papers."
+        if source_ctx:
+            task += f"\n\nAttached Source Evidence:\n{source_ctx}"
         result = agent.chat_with_tools(task) if agent.tools else agent.chat(task)
         if self._is_error(result):
             return result, False
@@ -443,3 +469,14 @@ class ResearchOrchestrator:
 
     def _print_phase(self, num: int, name: str, desc: str) -> None:
         config.safe_print(f"\n{Fore.YELLOW}  [{num}/{len(self.DEPTH_PHASES[self.depth])}] {name} - {desc}{Style.RESET_ALL}")
+
+    def print_log(self) -> None:
+        """Print execution summary log of all completed research phases."""
+        config.safe_print(f"\n{Fore.CYAN}{'='*62}")
+        config.safe_print(f"  EXECUTION LOG SUMMARY — Run ID: {self.run_id}")
+        config.safe_print(f"{'='*62}{Style.RESET_ALL}")
+        config.safe_print(f"  {'PHASE':<16} | {'STATUS':<10} | {'TIME':<10} | {'OUTPUT CHARS':<12}")
+        config.safe_print(f"{'-'*62}")
+        for entry in self.log:
+            config.safe_print(f"  {entry['phase']:<16} | {entry['status']:<10} | {entry['timestamp']:<10} | {entry['length']:<12d}")
+        config.safe_print(f"{'='*62}\n")

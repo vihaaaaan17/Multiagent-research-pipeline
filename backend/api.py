@@ -14,7 +14,7 @@ import sys
 import json
 import asyncio
 import time
-from typing import Optional, AsyncGenerator, Dict, Any
+from typing import Optional, AsyncGenerator, Dict, Any, List
 from fastapi import FastAPI, Query, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, FileResponse
@@ -49,6 +49,15 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+@app.middleware("http")
+async def add_no_cache_header(request, call_next):
+    response = await call_next(request)
+    if request.url.path.endswith(".css") or request.url.path.endswith(".js") or request.url.path == "/":
+        response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
+    return response
 
 
 @app.get("/api/health")
@@ -102,8 +111,222 @@ def get_report(filename: str):
     return {"filename": filename, "content": content}
 
 
-_ACTIVE_STREAM_LOCK = asyncio.Lock()
+from fastapi import File, UploadFile, Form
+from sources.service import SourceService
+from sources.status import SourceType, SourceStatus
+from sources.retrieval import SourceRetrievalEngine
+from sources.chunker import SourceChunker
 
+source_service = SourceService()
+
+# Module-level singleton: all upload + evidence queries share one ChromaDB connection
+# and one in-memory _chunks_store so chunks indexed at upload are still visible at query time.
+_retrieval_engine = SourceRetrievalEngine()
+_source_chunker = SourceChunker()
+
+
+class SourceToggleRequest(BaseModel):
+    active_source_ids: List[str]
+
+
+@app.get("/api/sources")
+def list_sources_endpoint():
+    """List all ingested sources and current active source IDs."""
+    sources = source_service.list_sources()
+    active_ids = source_service.get_active_sources()
+    return {
+        "sources": [s.model_dump() if hasattr(s, "model_dump") else s.dict() for s in sources],
+        "active_source_ids": active_ids
+    }
+
+
+@app.get("/api/sources/{source_id}")
+def get_source_endpoint(source_id: str):
+    """Retrieve details and extracted document summary for a source."""
+    src = source_service.get_source(source_id)
+    if not src:
+        raise HTTPException(status_code=404, detail="Source not found")
+    doc = source_service.get_document(source_id)
+    return {
+        "source": src.model_dump() if hasattr(src, "model_dump") else src.dict(),
+        "document": (doc.model_dump() if hasattr(doc, "model_dump") else doc.dict()) if doc else None
+    }
+
+
+@app.post("/api/sources/upload")
+async def upload_source_endpoint(
+    file: Optional[UploadFile] = File(None),
+    title: Optional[str] = Form(None),
+    source_type: Optional[str] = Form(None),
+    text_content: Optional[str] = Form(None),
+    url: Optional[str] = Form(None)
+):
+    """
+    Ingest user source (PDF, Web URL, YouTube, Audio, Text).
+    Runs deterministic extraction & quality gate.
+    """
+    origin = ""
+    st = SourceType.TEXT
+    src_title = title or "Attached Source"
+
+    if file:
+        filename = file.filename or "upload.txt"
+        ext = os.path.splitext(filename)[1].lower()
+        if ext not in [".pdf", ".txt", ".md", ".mp3", ".wav", ".m4a", ".aac"]:
+            raise HTTPException(status_code=400, detail=f"Unsupported file format '{ext}'. Allowed: PDF, Text, MP3, WAV, M4A.")
+
+        uploads_dir = os.path.abspath("reports/uploads")
+        os.makedirs(uploads_dir, exist_ok=True)
+        save_path = os.path.join(uploads_dir, f"{int(time.time())}_{filename}")
+
+        contents = await file.read()
+        with open(save_path, "wb") as f:
+            f.write(contents)
+
+        origin = save_path
+        src_title = title or filename
+        st = SourceType.PDF if ext == ".pdf" else (SourceType.AUDIO if ext in [".mp3", ".wav", ".m4a", ".aac"] else SourceType.TEXT)
+
+    elif url:
+        origin = url.strip()
+        if "youtube.com" in origin or "youtu.be" in origin:
+            st = SourceType.YOUTUBE
+        else:
+            st = SourceType.WEB
+        src_title = title or origin
+
+    elif text_content:
+        origin = text_content
+        st = SourceType.TEXT
+        src_title = title or "Raw Text Note"
+    else:
+        raise HTTPException(status_code=400, detail="Must provide file, url, or text_content.")
+
+    src = source_service.create_source(title=src_title, source_type=st, origin=origin)
+
+    # Ingest document & index into the shared vector engine BEFORE activating the source.
+    # This ensures only successfully extracted sources enter the active context.
+    ingest_ok = False
+    try:
+        doc = source_service.ingest_source(src.id)
+        chunks = _source_chunker.chunk_document(doc)
+        _retrieval_engine.delete_source_chunks(src.id)
+        _retrieval_engine.index_chunks(chunks, source_title=doc.title, source_type=st.value)
+        ingest_ok = True
+    except Exception as ex:
+        print(f"[API Warning] Source ingestion/indexing error for '{src.id}': {ex}")
+
+    # Only activate the source if ingestion succeeded
+    if ingest_ok:
+        active_ids = source_service.get_active_sources()
+        if src.id not in active_ids:
+            source_service.set_active_sources(active_ids + [src.id])
+
+    updated_src = source_service.get_source(src.id)
+    return updated_src.model_dump() if hasattr(updated_src, "model_dump") else updated_src.dict()
+
+
+class UnifiedSourceCreatePayload(BaseModel):
+    type: str
+    url: Optional[str] = None
+    title: Optional[str] = None
+    text: Optional[str] = None
+    file_path: Optional[str] = None
+
+
+@app.post("/api/sources")
+async def create_source_endpoint(payload: UnifiedSourceCreatePayload):
+    """
+    Unified source creation endpoint accepting JSON payloads.
+    Supports type = pdf, file, web, youtube, audio, text.
+    """
+    st_raw = (payload.type or "text").lower()
+    src_title = payload.title or payload.url or "Attached Source"
+    origin = payload.url or payload.text or payload.file_path or ""
+
+    if st_raw in ["pdf", "file"]:
+        st = SourceType.PDF
+    elif st_raw == "web":
+        st = SourceType.WEB
+    elif st_raw == "youtube":
+        st = SourceType.YOUTUBE
+    elif st_raw == "audio":
+        st = SourceType.AUDIO
+    elif st_raw == "text":
+        st = SourceType.TEXT
+    else:
+        raise HTTPException(status_code=400, detail=f"Unsupported source type '{payload.type}'")
+
+    if not origin and st != SourceType.TEXT:
+        raise HTTPException(status_code=400, detail="Must provide url, text, or file_path for source creation.")
+
+    src = source_service.create_source(title=src_title, source_type=st, origin=origin)
+
+    # Ingest document & index into the shared vector engine BEFORE activating the source.
+    ingest_ok = False
+    try:
+        doc = source_service.ingest_source(src.id)
+        chunks = _source_chunker.chunk_document(doc)
+        _retrieval_engine.delete_source_chunks(src.id)
+        _retrieval_engine.index_chunks(chunks, source_title=doc.title, source_type=st.value)
+        ingest_ok = True
+    except Exception as ex:
+        print(f"[API Warning] Source ingestion/indexing error for '{src.id}': {ex}")
+
+    if ingest_ok:
+        active_ids = source_service.get_active_sources()
+        if src.id not in active_ids:
+            source_service.set_active_sources(active_ids + [src.id])
+
+    updated_src = source_service.get_source(src.id)
+    return updated_src.model_dump() if hasattr(updated_src, "model_dump") else updated_src.dict()
+
+
+@app.post("/api/sources/toggle")
+def toggle_active_sources_endpoint(req: SourceToggleRequest):
+    """Toggle active source IDs for research context retrieval."""
+    source_service.set_active_sources(req.active_source_ids)
+    return {"active_source_ids": source_service.get_active_sources()}
+
+
+@app.post("/api/sources/clear")
+def clear_sources_endpoint():
+    """Clear all active sources for new chat session."""
+    source_service.set_active_sources([])
+    return {"status": "cleared", "active_source_ids": []}
+
+
+@app.post("/api/sources/{source_id}/retry")
+def retry_source_endpoint(source_id: str):
+    """Retry ingestion for a failed source."""
+    try:
+        doc = source_service.retry_source(source_id)
+        return {"status": "READY", "source_id": source_id}
+    except Exception as ex:
+        raise HTTPException(status_code=500, detail=str(ex))
+
+
+@app.delete("/api/sources/{source_id}")
+def delete_source_endpoint(source_id: str):
+    """Remove source from store and active set."""
+    removed = source_service.remove_source(source_id)
+    return {"removed": removed, "source_id": source_id}
+
+
+import threading
+
+_ACTIVE_STREAM_LOCK = asyncio.Lock()
+_WM_LOCK = threading.Lock()
+_active_working_memory: Optional[WorkingMemory] = None
+
+def get_active_working_memory() -> Optional[WorkingMemory]:
+    with _WM_LOCK:
+        return _active_working_memory
+
+def set_active_working_memory(wm: WorkingMemory) -> None:
+    global _active_working_memory
+    with _WM_LOCK:
+        _active_working_memory = wm
 
 active_working_memory = None
 
@@ -116,29 +339,42 @@ async def stream_research(
 ):
     """
     SSE Endpoint streaming live research phase transitions, ReAct tool executions,
-    Knowledge Graph updates, and the final synthesis report.
+    Knowledge Graph updates, active source context, and the final synthesis report.
     """
-    global active_working_memory
-
     async def event_generator():
-        global active_working_memory
         def send_event(event_type: str, data: Dict[str, Any]) -> str:
             return f"event: {event_type}\ndata: {json.dumps(data)}\n\n"
+
+        active_srcs = source_service.get_active_sources()
 
         yield send_event("status", {
             "visibility": "system",
             "category": "PHASE_STATUS",
-            "message": f"Initializing Research Orchestrator ({depth.upper()} mode, mode='{mode}')..."
+            "message": f"Initializing Research Orchestrator ({depth.upper()} mode, mode='{mode}', active_sources={len(active_srcs)})..."
         })
 
         working_mem = WorkingMemory(verbose=False)
-        active_working_memory = working_mem
+        working_mem._retrieval_engine = _retrieval_engine  # share the upload-time chunk index
+        set_active_working_memory(working_mem)
         long_mem = LongTermMemory(verbose=False)
+
+        # Pre-load evidence pack into working memory using the shared retrieval engine
+        # so the orchestrator phases can access PDF/YouTube content immediately.
+        if active_srcs:
+            try:
+                from sources.evidence import EvidenceEngine
+                ep = EvidenceEngine(retrieval_engine=_retrieval_engine).create_evidence_pack(
+                    query=question, active_source_ids=active_srcs, top_k=6
+                )
+                working_mem.set_evidence_pack(ep)
+            except Exception as _ep_err:
+                print(f"[API Warning] Pre-load evidence pack error: {_ep_err}")
 
         try:
             orc = ResearchOrchestrator(
                 working_memory=working_mem,
                 long_term_memory=long_mem,
+                active_source_ids=active_srcs,
                 depth=depth,
                 mode=mode,
                 verbose=False
@@ -256,9 +492,24 @@ class FollowupRequest(BaseModel):
 
 @app.post("/api/chat/followup")
 def chat_followup(req: FollowupRequest):
-    """Interactive follow-up question endpoint using query-aware memory retrieval."""
-    wm = active_working_memory or WorkingMemory(verbose=False)
+    """Interactive follow-up question endpoint using query-aware memory retrieval and active source evidence."""
+    wm = get_active_working_memory() or WorkingMemory(verbose=False)
+
+    # Ingest active sources into working memory for follow-up query using the shared retrieval engine
+    active_sids = source_service.get_active_sources()
+    if active_sids:
+        try:
+            from sources.evidence import EvidenceEngine
+            ep = EvidenceEngine(retrieval_engine=_retrieval_engine).create_evidence_pack(
+                query=req.question, active_source_ids=active_sids, top_k=5
+            )
+            wm.set_evidence_pack(ep)
+        except Exception as ex:
+            print(f"[Followup Warning] Source evidence pack creation error: {ex}")
+
     query_context = wm.get_context(req.question)
+
+    report_context_str = f"### PREVIOUS REPORT / CONVERSATION CONTEXT:\n{req.report_context}\n" if req.report_context else ""
 
     messages = [
         {
@@ -268,8 +519,10 @@ def chat_followup(req: FollowupRequest):
                 "CRITICAL CONSTRAINTS:\n"
                 "1. DO NOT output any emojis (e.g. 🔹, 🧠, 📌, ✅, ⚠️, 📝, etc.).\n"
                 "2. DO NOT output internal thinking processes, scratchpads, or 'Here's a thinking process:' preambles. Output ONLY the clean final answer.\n"
-                "3. Use standard LaTeX math delimiters ($ ... $ for inline math, $$ ... $$ for display math).\n\n"
-                f"### RELEVANT MEMORY CONTEXT:\n{query_context}"
+                "3. Use standard LaTeX math delimiters ($ ... $ for inline math, $$ ... $$ for display math).\n"
+                "4. If active source evidence is provided below, directly base your answer on that evidence and reference the source title/citation.\n\n"
+                f"{report_context_str}"
+                f"### RELEVANT MEMORY & SOURCE EVIDENCE CONTEXT:\n{query_context}"
             )
         }
     ]
@@ -293,12 +546,12 @@ def chat_followup(req: FollowupRequest):
 @app.get("/api/graph")
 def get_knowledge_graph():
     """Return complete Knowledge Graph nodes and edges for live visualizer."""
-    global active_working_memory
+    wm = get_active_working_memory()
     data = {}
 
-    if active_working_memory:
+    if wm:
         try:
-            data = active_working_memory.graph_memory.to_dict()
+            data = wm.graph_memory.to_dict()
         except Exception:
             pass
 
@@ -362,6 +615,20 @@ def get_knowledge_graph():
 
 # Mount static frontend directory
 frontend_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "frontend"))
+
+@app.get("/favicon.ico")
+def serve_favicon():
+    fav_path = os.path.join(frontend_dir, "favicon.ico")
+    if os.path.exists(fav_path):
+        return FileResponse(fav_path, media_type="image/x-icon")
+    raise HTTPException(status_code=404, detail="Favicon not found")
+
+@app.get("/favicon.png")
+def serve_favicon_png():
+    fav_path = os.path.join(frontend_dir, "favicon.png")
+    if os.path.exists(fav_path):
+        return FileResponse(fav_path, media_type="image/png")
+    raise HTTPException(status_code=404, detail="Favicon PNG not found")
 
 @app.get("/research/{full_path:path}")
 def serve_research_spa(full_path: str):
