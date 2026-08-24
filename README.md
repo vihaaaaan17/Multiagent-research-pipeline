@@ -146,19 +146,46 @@ Every extracted text payload must pass through the deterministic Quality Gate pr
 
 ## Google Gemini Engine & Model Failover Routing (`core/providers.py`)
 
-Noesis operates exclusively on Google's Gemini models via the `GeminiProvider` class and `call_with_fallback()` router. To ensure zero downtime and uninterrupted long-form research execution, the system implements an instant model failover cascade:
+Noesis operates exclusively on Google's Gemini models via the `GeminiProvider` class and `call_with_fallback()` router. To ensure zero downtime and uninterrupted long-form research execution, the system implements task-aware model routing and instant zero-delay failover cascades:
 
-### 1. Primary Model Dispatch
-- Primary Model: `gemini-3.1-flash-lite` (high-throughput, low-latency reasoning).
-- All prompt packages undergo canonical system/user message construction before dispatch to the Google Generative AI API.
+### Gemini API Model Router Architecture Diagram
 
-### 2. Instant Failover Cascade Sequence
-When the primary model encounters a rate limit (HTTP 429), quota depletion, or context window overflow, `GeminiProvider` immediately fails over (with 0ms delay) to the next candidate model in the fallback cascade:
-1. `gemini-3.1-flash-lite` (Primary)
-2. `gemini-2.0-flash-lite` (Secondary High-Speed Fallback)
-3. `gemini-1.5-flash` (Tertiary Stable Fallback)
-4. `gemini-2.5-flash` (Quaternary Capacity Fallback)
-5. `gemini-3.7-flash` (Final High-Capacity Fallback)
+```mermaid
+flowchart TD
+    Req([API Request Received]) --> Dec{"Determine Phase / Task Type"}
+
+    %% Branch 1: Stage 1 Research
+    Dec -->|"Stage 1 Research<br/>(Understand, Literature, Computation, Follow-ups)"| B1_Primary["Primary:<br/>GEMINI_RESEARCH_MODE<br/>(gemini-3.1-flash-lite)"]
+    B1_Primary -->|200 OK| Out([Return Clean Output])
+    B1_Primary -->|429 Rate Limit| B1_F1["Instant Failover (0ms)"]
+    B1_F1 --> B1_M2["Try gemini-2.0-flash-lite"]
+    B1_M2 -->|200 OK| Out
+    B1_M2 -->|429 Rate Limit| B1_F2["Instant Failover (0ms)"]
+    B1_F2 --> B1_M3["Try gemini-1.5-flash"]
+    B1_M3 -->|200 OK| Out
+
+    %% Branch 2: Deep Math & Evaluation
+    Dec -->|"Deep Math & Evaluation<br/>(Mathematics, Judge)"| B2_Primary["Primary:<br/>GEMINI_PRO_MODEL<br/>(gemini-2.5-pro)"]
+    B2_Primary -->|200 OK| Out
+    B2_Primary -->|"429 Rate Limit / 50 RPD Limit"| B2_F1["Instant Failover (0ms)"]
+    B2_F1 --> B2_M2["Try GEMINI_RESEARCH_MODE<br/>(gemini-3.1-flash-lite)"]
+    B2_M2 -->|200 OK| Out
+
+    %% Branch 3: Final Report Generation
+    Dec -->|"Final Report Generation<br/>(Report Section Writer)"| B3_Primary["Primary:<br/>GEMINI_FINAL_MODEL<br/>(gemini-3.7-flash)"]
+    B3_Primary -->|200 OK| Out
+    B3_Primary -->|429 Rate Limit| B3_F1["Instant Failover (0ms)"]
+    B3_F1 --> B3_M2["Try gemini-3.1-flash-lite"]
+    B3_M2 -->|200 OK| Out
+```
+
+### 1. Task-Aware Model Routing
+- Stage 1 Research (Understand, Literature, Computation, Follow-ups): Dispatches to `gemini-3.1-flash-lite` for high-throughput, rapid reasoning loops.
+- Deep Mathematics & Evaluation (Mathematics, Peer Review Judge): Dispatches to `gemini-2.5-pro` for high-precision symbolic math derivations and referee critique.
+- Final Report Generation (Report Section Writer): Dispatches to `gemini-3.7-flash` for long-form academic report synthesis.
+
+### 2. Instant Failover Cascade Sequence (0ms Delay)
+When any model hits an HTTP 429 rate limit, 50 RPD quota cap, or context window overflow, `GeminiProvider` immediately redirects execution to its designated fallback model with zero sleep delay.
 
 ### 3. Scientific Markdown & LaTeX Output Sanitization
 Every LLM response is automatically processed through `sanitize_scientific_markdown()`:
